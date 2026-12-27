@@ -5,6 +5,7 @@ const path = require('path');
 const fs = require('fs');
 const Database = require('better-sqlite3');
 const multer = require('multer');
+const archiver = require('archiver');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -86,7 +87,12 @@ app.use((req, res, next) => {
   if (ct.includes('multipart/form-data')) return next();
   express.json({ limit: '10mb' })(req, res, next);
 });
-app.use('/uploads', express.static(UPLOAD_DIR));
+app.use('/uploads', (req, res, next) => {
+  const filename = path.basename(req.path);
+  const isPublicPhoto = db.prepare('SELECT 1 FROM property_photos WHERE filename = ?').get(filename);
+  if (isPublicPhoto) return next();
+  return authenticate(req, res, next);
+}, express.static(UPLOAD_DIR));
 app.use(express.static(path.join(__dirname, 'public')));
 
 // ── Auth ─────────────────────────────────────────
@@ -502,6 +508,54 @@ app.post('/api/expenses/upload-receipt', authenticate, (req, res, next) => {
     if (err) return res.status(400).json({ error: 'Upload failed: ' + err.message });
     if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
     res.json({ success: true, filename: req.file.filename, url: `/uploads/${req.file.filename}` });
+  });
+});
+
+app.get('/api/expenses/receipt/:filename', authenticate, (req, res) => {
+  const filename = req.params.filename;
+  if (path.basename(filename) !== filename) return res.status(404).json({ error: 'Receipt not found' });
+  const filepath = path.resolve(UPLOAD_DIR, filename);
+  if (path.dirname(filepath) !== path.resolve(UPLOAD_DIR) || !fs.existsSync(filepath)) {
+    return res.status(404).json({ error: 'Receipt not found' });
+  }
+  res.sendFile(filepath);
+});
+
+app.get('/api/expenses/receipts.zip', authenticate, (req, res) => {
+  const year = String(req.query.year || new Date().getFullYear());
+  if (!/^\d{4}$/.test(year)) return res.status(400).json({ error: 'Year must be four digits' });
+
+  const expenses = db.prepare(
+    "SELECT id, expense_date, amount, vendor, receipt_filename FROM expenses WHERE strftime('%Y', expense_date) = ? AND receipt_filename IS NOT NULL ORDER BY expense_date ASC"
+  ).all(year);
+  const uploadRoot = path.resolve(UPLOAD_DIR);
+  const receipts = expenses.filter((expense) => {
+    const filepath = path.resolve(uploadRoot, expense.receipt_filename);
+    return path.dirname(filepath) === uploadRoot && fs.existsSync(filepath) && fs.statSync(filepath).isFile();
+  });
+  if (receipts.length === 0) return res.status(404).json({ error: `No receipts found for ${year}` });
+
+  const safeName = (value) => String(value || 'receipt')
+    .replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 50) || 'receipt';
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', `attachment; filename=Receipts_${year}.zip`);
+
+  const archive = archiver('zip', { zlib: { level: 9 } });
+  archive.on('error', (err) => {
+    console.error('Receipt archive error:', err);
+    if (!res.headersSent) res.status(500).json({ error: 'Could not create receipt archive' });
+    else res.destroy(err);
+  });
+  archive.pipe(res);
+  for (const expense of receipts) {
+    const ext = path.extname(expense.receipt_filename).replace(/[^.a-zA-Z0-9]/g, '');
+    const name = `${expense.expense_date}_${safeName(expense.vendor)}_${Number(expense.amount).toFixed(2)}_${expense.id}${ext}`;
+    archive.file(path.join(uploadRoot, expense.receipt_filename), { name });
+  }
+  archive.finalize().catch((err) => {
+    console.error('Receipt archive finalization error:', err);
+    if (!res.headersSent) res.status(500).json({ error: 'Could not create receipt archive' });
+    else res.destroy(err);
   });
 });
 

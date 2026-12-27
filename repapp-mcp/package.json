@@ -1,0 +1,23 @@
+{
+  "name": "repapp-mcp",
+  "version": "1.0.0",
+  "description": "Read-only MCP server bridging Claude to the RepApp / Colletti Coastal Properties expense & REP-hours tracker",
+  "type": "module",
+  "main": "index.js",
+  "bin": {
+    "repapp-mcp": "index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node index.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "zod": "^4.6.4"
+  }
+}
