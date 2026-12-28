@@ -525,9 +525,23 @@ app.get('/api/expenses/receipts.zip', authenticate, (req, res) => {
   const year = String(req.query.year || new Date().getFullYear());
   if (!/^\d{4}$/.test(year)) return res.status(400).json({ error: 'Year must be four digits' });
 
+  let selectedIds = null;
+  if (req.query.ids !== undefined) {
+    const rawIds = String(req.query.ids).split(',');
+    if (!rawIds.length || rawIds.some((id) => !/^[1-9]\d*$/.test(id))) {
+      return res.status(400).json({ error: 'Receipt IDs must be positive integers' });
+    }
+    selectedIds = [...new Set(rawIds.map(Number))];
+    if (selectedIds.length > 500) return res.status(400).json({ error: 'Select no more than 500 receipts at a time' });
+  }
+
+  const idFilter = selectedIds ? ` AND id IN (${selectedIds.map(() => '?').join(',')})` : '';
   const expenses = db.prepare(
-    "SELECT id, expense_date, amount, vendor, receipt_filename FROM expenses WHERE strftime('%Y', expense_date) = ? AND receipt_filename IS NOT NULL ORDER BY expense_date ASC"
-  ).all(year);
+    `SELECT id, expense_date, amount, vendor, receipt_filename FROM expenses WHERE strftime('%Y', expense_date) = ? AND receipt_filename IS NOT NULL${idFilter} ORDER BY expense_date ASC`
+  ).all(year, ...(selectedIds || []));
+  if (selectedIds && expenses.length !== selectedIds.length) {
+    return res.status(404).json({ error: 'One or more selected expenses has no receipt for that year' });
+  }
   const uploadRoot = path.resolve(UPLOAD_DIR);
   const receipts = expenses.filter((expense) => {
     const filepath = path.resolve(uploadRoot, expense.receipt_filename);
@@ -537,6 +551,20 @@ app.get('/api/expenses/receipts.zip', authenticate, (req, res) => {
 
   const safeName = (value) => String(value || 'receipt')
     .replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 50) || 'receipt';
+  const receiptName = (expense) => {
+    const ext = path.extname(expense.receipt_filename).replace(/[^.a-zA-Z0-9]/g, '');
+    return `${expense.expense_date}_${safeName(expense.vendor)}_${Number(expense.amount).toFixed(2)}_${expense.id}${ext}`;
+  };
+
+  if (selectedIds?.length === 1) {
+    return res.download(path.join(uploadRoot, receipts[0].receipt_filename), receiptName(receipts[0]), (err) => {
+      if (err) {
+        console.error('Receipt download error:', err);
+        if (!res.headersSent) res.status(500).json({ error: 'Could not download receipt' });
+      }
+    });
+  }
+
   res.setHeader('Content-Type', 'application/zip');
   res.setHeader('Content-Disposition', `attachment; filename=Receipts_${year}.zip`);
 
@@ -548,9 +576,7 @@ app.get('/api/expenses/receipts.zip', authenticate, (req, res) => {
   });
   archive.pipe(res);
   for (const expense of receipts) {
-    const ext = path.extname(expense.receipt_filename).replace(/[^.a-zA-Z0-9]/g, '');
-    const name = `${expense.expense_date}_${safeName(expense.vendor)}_${Number(expense.amount).toFixed(2)}_${expense.id}${ext}`;
-    archive.file(path.join(uploadRoot, expense.receipt_filename), { name });
+    archive.file(path.join(uploadRoot, expense.receipt_filename), { name: receiptName(expense) });
   }
   archive.finalize().catch((err) => {
     console.error('Receipt archive finalization error:', err);
