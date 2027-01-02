@@ -324,22 +324,39 @@ function mapProperty(raw) {
 
 // POST /api/entries/import — Bulk CSV upload for REP hours
 app.post('/api/entries/import', authenticate, (req, res) => {
-  const { csv } = req.body;
+  const { csv, replace } = req.body;
   if (!csv) return res.status(400).json({ error: 'Missing csv data' });
   const rows = parseCSV(csv);
   if (rows.length === 0) return res.status(400).json({ error: 'No valid rows found' });
   if (rows.length > 2000) return res.status(400).json({ error: 'Maximum 2000 rows per upload' });
 
   const stmt = db.prepare('INSERT INTO entries (entry_date, hours, minutes, category, property, description, mileage) VALUES (?, ?, ?, ?, ?, ?, ?)');
-  let imported = 0, skipped = 0, errors = [];
+  const deleteYear = db.prepare("DELETE FROM entries WHERE strftime('%Y', entry_date) = ?");
+  let imported = 0, skipped = 0, deleted = 0;
+  const errors = [];
+  const normalizedRows = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const date = normalizeDate(r.date);
+    const hours = parseFloat(r.hours || '0');
+    if (!date || hours <= 0) {
+      skipped++;
+      errors.push(`Row ${i+2}: Invalid date "${r.date}" or hours`);
+      continue;
+    }
+    normalizedRows.push({ date, hours, r });
+  }
 
   const tx = db.transaction(() => {
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i];
+    if (replace !== false) {
+      const years = [...new Set(normalizedRows.map(x => x.date.slice(0, 4)))];
+      for (const year of years) deleted += deleteYear.run(year).changes;
+    }
+
+    for (let i = 0; i < normalizedRows.length; i++) {
+      const { date, hours, r } = normalizedRows[i];
       try {
-        const date = normalizeDate(r.date);
-        const hours = parseFloat(r.hours || '0');
-        if (!date || hours <= 0) { skipped++; errors.push(`Row ${i+2}: Invalid date "${r.date}" or hours`); continue; }
         const category = mapEntryCategory(r.category);
         const property = mapProperty(r.property);
         const description = r.description || '';
@@ -347,11 +364,14 @@ app.post('/api/entries/import', authenticate, (req, res) => {
         const mins = Math.round((hours - Math.floor(hours)) * 60);
         stmt.run(date, hours, mins, category, property, description, mileage);
         imported++;
-      } catch (e) { errors.push(`Row ${i + 2}: ${e.message}`); skipped++; }
+      } catch (e) {
+        errors.push(`Row ${i + 2}: ${e.message}`);
+        skipped++;
+      }
     }
   });
   tx();
-  res.json({ success: true, imported, skipped, total: rows.length, errors: errors.slice(0, 10) });
+  res.json({ success: true, imported, skipped, deleted, total: rows.length, errors: errors.slice(0, 10) });
 });
 
 // DELETE /api/entries/cleanup — Remove entries with invalid dates (from bad imports)
